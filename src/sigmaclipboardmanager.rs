@@ -1,6 +1,6 @@
 //! SigmaClipboardManager - Clipboard Management System
 //!
-//! Provides comprehensive clipboard management inspired by Linux clipboard tools.
+//! Provides comprehensive clipboard management SigmaOS-native component
 //! Supports clipboard history, format support, and item management.
 
 
