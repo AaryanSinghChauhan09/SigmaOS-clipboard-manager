@@ -3,11 +3,9 @@
 //! Provides comprehensive clipboard management SigmaOS-native component
 //! Supports clipboard history, format support, and item management.
 
-
 extern crate alloc;
 
 use alloc::{
-    collections::BTreeMap,
     string::{String, ToString},
     vec::Vec,
 };
@@ -127,11 +125,14 @@ impl Default for SigmaClipboardManager {
     }
 }
 
-static SIGMACLIPBOARDMANAGER_INSTANCE: std::sync::OnceLock<std::sync::Mutex<SigmaClipboardManager>> =
-    std::sync::OnceLock::new();
+static SIGMACLIPBOARDMANAGER_INSTANCE: std::sync::OnceLock<
+    std::sync::Mutex<SigmaClipboardManager>,
+> = std::sync::OnceLock::new();
 
 pub fn init_sigmaclipboardmanager(max_history: usize) {
-    let _ = SIGMACLIPBOARDMANAGER_INSTANCE.set(std::sync::Mutex::new(SigmaClipboardManager::new(max_history)));
+    let _ = SIGMACLIPBOARDMANAGER_INSTANCE.set(std::sync::Mutex::new(SigmaClipboardManager::new(
+        max_history,
+    )));
 }
 
 pub fn get_sigmaclipboardmanager() -> std::sync::MutexGuard<'static, SigmaClipboardManager> {
