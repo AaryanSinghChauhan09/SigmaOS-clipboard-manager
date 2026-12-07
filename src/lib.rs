@@ -1,243 +1,346 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-clipboard-manager: clipboard manager component model.
+//! SigmaOS-clipboard-manager: system clipboard access and history.
 //!
-//! Real implementation: managers, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Real implementation over the platform clipboard tools:
+//! Wayland (`wl-paste`/`wl-copy`) or X11 (`xclip`/`xsel`), selected by
+//! `WAYLAND_DISPLAY`/`DISPLAY` and binary availability. Every binary is
+//! overridable via env (`SIGMAOS_WL_PASTE`, `SIGMAOS_WL_COPY`,
+//! `SIGMAOS_XCLIP`, `SIGMAOS_XSEL`). Clipboard writes spawn the helper
+//! detached — `wl-copy`/`xclip` must stay alive to serve the selection,
+//! so we never `wait()` on them.
+//!
+//! `History` keeps a bounded, deduplicated record of clipboard texts,
+//! persisted under the XDG state dir.
 
-/// Clipboard management module (history, formats, items).
+/// Clipboard item/format model (alloc-only, no I/O).
 pub mod sigmaclipboardmanager;
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::fmt;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Manager {
-    pub id: String,
-    pub name: String,
-    pub kind: String,
-    pub detail: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
 
 #[derive(Debug)]
-pub enum ClipboardManagerError {
-    EmptyManagerName,
-    DuplicateManager(String),
-    EmptyEventSubject,
+pub enum ClipboardError {
+    NoBackend,
+    BackendFailed { tool: &'static str, stderr: String },
     Io(std::io::Error),
-    CorruptLine(usize),
+    EmptyHistory,
 }
 
-impl fmt::Display for ClipboardManagerError {
+impl fmt::Display for ClipboardError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::EmptyManagerName => write!(f, "manager name must not be empty"),
-            Self::DuplicateManager(id) => write!(f, "duplicate manager {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
+            Self::NoBackend => write!(
+                f,
+                "no clipboard backend found (need wl-paste/wl-copy or xclip/xsel)"
+            ),
+            Self::BackendFailed { tool, stderr } => {
+                write!(f, "{tool} failed: {}", stderr.trim())
+            }
             Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
+            Self::EmptyHistory => write!(f, "clipboard history is empty"),
         }
     }
 }
 
-impl std::error::Error for ClipboardManagerError {}
+impl std::error::Error for ClipboardError {}
 
-pub struct ClipboardManager {
-    pub name: String,
-    managers: BTreeMap<String, Manager>,
-    events: BTreeMap<String, Event>,
+impl From<std::io::Error> for ClipboardError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
 }
 
-impl ClipboardManager {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            managers: BTreeMap::new(),
-            events: BTreeMap::new(),
+/// Which clipboard stack to use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackendKind {
+    Wayland,
+    X11,
+}
+
+/// Resolved clipboard backend with concrete binary paths.
+#[derive(Debug, Clone)]
+pub struct Backend {
+    pub kind: BackendKind,
+    /// Read clipboard to stdout (`wl-paste -n` or `xclip -o -selection clipboard`).
+    pub paste: PathBuf,
+    /// Write stdin to clipboard, detached (`wl-copy` or `xclip -i -selection clipboard`).
+    pub copy: PathBuf,
+    /// Extra args for the copy command.
+    copy_args: Vec<String>,
+    /// Extra args for the paste command.
+    paste_args: Vec<String>,
+}
+
+fn which(env: &str, name: &str) -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os(env) {
+        return Some(PathBuf::from(p));
+    }
+    // PATH lookup without extra deps.
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(name);
+        if cand.is_file() {
+            return Some(cand);
         }
     }
+    None
+}
 
-    pub fn add_manager(&mut self, item: Manager) -> Result<(), ClipboardManagerError> {
-        if item.name.trim().is_empty() {
-            return Err(ClipboardManagerError::EmptyManagerName);
-        }
-        let id = item.id.clone();
-        if self.managers.contains_key(&id) {
-            return Err(ClipboardManagerError::DuplicateManager(id.clone()));
-        }
-        self.managers.insert(id, item);
-        Ok(())
-    }
+fn usable(p: &std::path::Path) -> bool {
+    p.is_file() || std::env::var_os("SIGMAOS_FORCE_BACKEND").is_some()
+}
 
-    pub fn manager_count(&self) -> usize {
-        self.managers.len()
-    }
+/// Detect a usable backend: Wayland first (matches compositor session),
+/// then X11. Env overrides win regardless of session type.
+impl Backend {
+    pub fn detect() -> Result<Self, ClipboardError> {
+        let wl_paste = std::env::var_os("SIGMAOS_WL_PASTE").map(PathBuf::from);
+        let wl_copy = std::env::var_os("SIGMAOS_WL_COPY").map(PathBuf::from);
+        let xclip = std::env::var_os("SIGMAOS_XCLIP").map(PathBuf::from);
+        let xsel = std::env::var_os("SIGMAOS_XSEL").map(PathBuf::from);
 
-    pub fn get_manager(&self, id: &str) -> Option<&Manager> {
-        self.managers.get(id)
-    }
+        let wayland_session = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || wl_paste.is_some()
+            || wl_copy.is_some();
+        let x_session = std::env::var_os("DISPLAY").is_some() || xclip.is_some() || xsel.is_some();
 
-    pub fn add_event(&mut self, event: Event) -> Result<(), ClipboardManagerError> {
-        if event.subject.trim().is_empty() {
-            return Err(ClipboardManagerError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn managers(&self) -> impl Iterator<Item = &Manager> {
-        self.managers.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.managers.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, ClipboardManagerError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(ClipboardManagerError::Io(e)),
-        };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || ClipboardManagerError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_manager(Manager {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
+        if wayland_session || (!x_session && (wl_paste.is_some() || wl_copy.is_some())) {
+            let paste = wl_paste.or_else(|| which("SIGMAOS_WL_PASTE", "wl-paste"));
+            let copy = wl_copy.or_else(|| which("SIGMAOS_WL_COPY", "wl-copy"));
+            if let (Some(p), Some(c)) = (paste, copy) {
+                if usable(&p) && usable(&c) {
+                    return Ok(Self {
+                        kind: BackendKind::Wayland,
+                        paste: p,
+                        copy: c,
+                        copy_args: Vec::new(), // wl-copy reads stdin, stays resident
+                        paste_args: vec!["-n".into()], // no trailing newline
+                    });
                 }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
             }
         }
-        Ok(store)
+
+        // X11: prefer xclip, fall back to xsel.
+        let xc = xclip.or_else(|| which("SIGMAOS_XCLIP", "xclip"));
+        let xs = xsel.or_else(|| which("SIGMAOS_XSEL", "xsel"));
+        if let Some(x) = xc {
+            if usable(&x) {
+                return Ok(Self {
+                    kind: BackendKind::X11,
+                    paste: x.clone(),
+                    copy: x,
+                    copy_args: vec!["-selection".into(), "clipboard".into(), "-i".into()],
+                    paste_args: vec!["-selection".into(), "clipboard".into(), "-o".into()],
+                });
+            }
+        }
+        if let Some(xs) = xs {
+            if usable(&xs) {
+                return Ok(Self {
+                    kind: BackendKind::X11,
+                    paste: xs.clone(),
+                    copy: xs,
+                    copy_args: vec!["--clipboard".into(), "--input".into()],
+                    paste_args: vec!["--clipboard".into(), "--output".into()],
+                });
+            }
+        }
+        Err(ClipboardError::NoBackend)
+    }
+
+    /// Read clipboard text.
+    pub fn read(&self) -> Result<String, ClipboardError> {
+        let out = Command::new(&self.paste)
+            .args(&self.paste_args)
+            .output()
+            .map_err(|_| ClipboardError::BackendFailed {
+                tool: "clipboard-paste",
+                stderr: "spawn failed".into(),
+            })?;
+        if !out.status.success() {
+            return Err(ClipboardError::BackendFailed {
+                tool: "clipboard-paste",
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// Write text to the clipboard. Spawns the copy helper detached —
+    /// clipboard managers must keep running to serve paste requests.
+    pub fn write(&self, text: &str) -> Result<(), ClipboardError> {
+        let mut child = Command::new(&self.copy)
+            .args(&self.copy_args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| ClipboardError::BackendFailed {
+                tool: "clipboard-copy",
+                stderr: "spawn failed".into(),
+            })?;
+        use std::io::Write;
+        if let Some(mut stdin) = child.stdin.take() {
+            // Ignore EPIPE: the helper may exit early on some backends.
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        Ok(())
+    }
+}
+
+/// Bounded clipboard history persisted as TSV under the XDG state dir.
+pub struct History {
+    entries: VecDeque<String>,
+    cap: usize,
+    path: PathBuf,
+}
+
+impl History {
+    /// History file: `SIGMAOS_CLIPBOARD_HISTORY`, else
+    /// `$XDG_STATE_HOME/sigmaos/clipboard-history.tsv`.
+    pub fn new(cap: usize) -> Result<Self, ClipboardError> {
+        let path = std::env::var_os("SIGMAOS_CLIPBOARD_HISTORY")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("XDG_STATE_HOME")
+                    .map(|d| PathBuf::from(d).join("sigmaos/clipboard-history.tsv"))
+            })
+            .unwrap_or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join(".local/state/sigmaos/clipboard-history.tsv"))
+                    .unwrap_or_else(|| PathBuf::from("clipboard-history.tsv"))
+            });
+        let mut h = Self {
+            entries: VecDeque::new(),
+            cap: cap.max(1),
+            path,
+        };
+        h.load()?;
+        Ok(h)
+    }
+
+    fn load(&mut self) -> Result<(), ClipboardError> {
+        let text = match std::fs::read_to_string(&self.path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        for line in text.lines() {
+            if let Some(item) = line.strip_prefix("I\t") {
+                self.entries
+                    .push_back(item.replace("\\t", "\t").replace("\\n", "\n"));
+            }
+        }
+        while self.entries.len() > self.cap {
+            self.entries.pop_front();
+        }
+        Ok(())
+    }
+
+    fn save(&self) -> Result<(), ClipboardError> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out = String::new();
+        for e in &self.entries {
+            let flat = e
+                .replace('\\', "\\\\")
+                .replace('\t', "\\t")
+                .replace('\n', "\\n");
+            out.push_str(&format!("I\t{flat}\n"));
+        }
+        std::fs::write(&self.path, out)?;
+        Ok(())
+    }
+
+    /// Record clipboard text. Consecutive duplicates are collapsed.
+    pub fn push(&mut self, text: &str) -> Result<(), ClipboardError> {
+        let text = text.trim_end_matches('\n').to_string();
+        if text.is_empty() {
+            return Ok(());
+        }
+        if self.entries.back() == Some(&text) {
+            return Ok(());
+        }
+        self.entries.push_back(text);
+        while self.entries.len() > self.cap {
+            self.entries.pop_front();
+        }
+        self.save()
+    }
+
+    /// Most recent entry.
+    pub fn latest(&self) -> Result<&str, ClipboardError> {
+        self.entries
+            .back()
+            .map(String::as_str)
+            .ok_or(ClipboardError::EmptyHistory)
+    }
+
+    /// All entries, oldest first.
+    pub fn entries(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(String::as_str)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn clear(&mut self) -> Result<(), ClipboardError> {
+        self.entries.clear();
+        self.save()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
-    fn sample_manager(id: &str, name: &str) -> Manager {
-        Manager {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    // History tests mutate the process-wide SIGMAOS_CLIPBOARD_HISTORY
+    // env var — serialize them.
+    static HISTORY_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn test_history_dedup_and_cap() {
+        let _g = HISTORY_LOCK.lock().unwrap();
+        std::env::set_var(
+            "SIGMAOS_CLIPBOARD_HISTORY",
+            std::env::temp_dir().join(format!("clip-hist-{}", std::process::id())),
+        );
+        let mut h = History::new(3).unwrap();
+        h.push("one\n").unwrap();
+        h.push("one\n").unwrap(); // dup collapsed
+        h.push("two").unwrap();
+        h.push("three").unwrap();
+        h.push("four").unwrap(); // evicts "one"
+        assert_eq!(h.len(), 3);
+        assert_eq!(h.latest().unwrap(), "four");
+        let items: Vec<&str> = h.entries().collect();
+        assert_eq!(items, ["two", "three", "four"]);
+        // reload persists
+        let h2 = History::new(3).unwrap();
+        assert_eq!(h2.len(), 3);
+        std::env::remove_var("SIGMAOS_CLIPBOARD_HISTORY");
     }
 
     #[test]
-    fn test_create() {
-        let m = ClipboardManager::new("ClipboardManager");
-        assert_eq!(m.name, "ClipboardManager");
-        assert_eq!(m.manager_count(), 0);
-        assert_eq!(m.event_count(), 0);
-    }
-
-    #[test]
-    fn test_add_manager() {
-        let mut m = ClipboardManager::new("ClipboardManager");
-        m.add_manager(sample_manager("a1", "Alpha")).unwrap();
-        assert_eq!(m.manager_count(), 1);
-        assert!(m.get_manager("a1").is_some());
-    }
-
-    #[test]
-    fn test_empty_name_rejected() {
-        let mut m = ClipboardManager::new("ClipboardManager");
-        assert!(m.add_manager(sample_manager("x", "   ")).is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = ClipboardManager::new("ClipboardManager");
-        m.add_manager(sample_manager("x", "One")).unwrap();
-        assert!(m.add_manager(sample_manager("x", "Two")).is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = ClipboardManager::new("ClipboardManager");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn test_history_clear() {
+        let _g = HISTORY_LOCK.lock().unwrap();
+        std::env::set_var(
+            "SIGMAOS_CLIPBOARD_HISTORY",
+            std::env::temp_dir().join(format!("clip-hist2-{}", std::process::id())),
+        );
+        let mut h = History::new(5).unwrap();
+        h.push("x").unwrap();
+        h.clear().unwrap();
+        assert!(matches!(h.latest(), Err(ClipboardError::EmptyHistory)));
+        std::env::remove_var("SIGMAOS_CLIPBOARD_HISTORY");
     }
 }
