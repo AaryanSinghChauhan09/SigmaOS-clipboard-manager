@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-clipboard-manager — system clipboard CLI.
 //!
 //! Commands:
