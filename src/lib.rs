@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn test_history_dedup_and_cap() {
-        let _g = HISTORY_LOCK.lock().unwrap();
+        let _g = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var(
             "SIGMAOS_CLIPBOARD_HISTORY",
             std::env::temp_dir().join(format!("clip-hist-{}", std::process::id())),
@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn test_history_clear() {
-        let _g = HISTORY_LOCK.lock().unwrap();
+        let _g = HISTORY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var(
             "SIGMAOS_CLIPBOARD_HISTORY",
             std::env::temp_dir().join(format!("clip-hist2-{}", std::process::id())),

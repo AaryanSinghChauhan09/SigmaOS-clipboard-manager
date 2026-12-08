@@ -423,7 +423,7 @@ mod tests {
 
     #[test]
     fn test_system_clipboard_roundtrip() {
-        let _g = CLIP_LOCK.lock().unwrap();
+        let _g = CLIP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         stub_clipboard();
         // write then read back via the fake backend
         write_system_clipboard("hello sigma").unwrap();
@@ -436,7 +436,7 @@ mod tests {
 
     #[test]
     fn test_sync_and_copy_item() {
-        let _g = CLIP_LOCK.lock().unwrap();
+        let _g = CLIP_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         stub_clipboard();
         let mut mgr = SigmaClipboardManager::new(10);
         let id = mgr.sync_from_system().unwrap();
