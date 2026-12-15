@@ -21,24 +21,29 @@ fn fail(msg: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: sigmaos-clipboard-manager <command>\n\
+const USAGE: &str = "usage: sigmaos-clipboard-manager <command>\n\
          \n\
          commands:\n\
          \x20 get                  print clipboard contents\n\
          \x20 set TEXT             copy TEXT to clipboard (+ history)\n\
          \x20 history [N]          show last N entries (default 10)\n\
          \x20 clear                clear history\n\
-         \x20 backend              show detected backend"
-    );
+         \x20 backend              show detected backend";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
     std::process::exit(2);
+}
+
+fn help() -> ! {
+    println!("{USAGE}");
+    std::process::exit(0);
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        usage();
+        help();
     }
 
     match args[0].as_str() {
