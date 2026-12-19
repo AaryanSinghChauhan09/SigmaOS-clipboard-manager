@@ -1,6 +1,6 @@
 ---
 name: sigmaos-clipboard-manager-maintenance
-description: Maintain SigmaOS-clipboard-manager (system): clipboard manager
+description: "Maintain SigmaOS-clipboard-manager (system): clipboard manager"
 ---
 
 # SigmaOS-clipboard-manager Maintenance & Parity Skill
