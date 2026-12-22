@@ -3,7 +3,7 @@ name = "SigmaOS-clipboard-manager"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
-description = "SigmaOS clipboard-manager component - desktop"
+description = "clipboard manager"
 
 [lib]
 name = "clipboard_manager"
