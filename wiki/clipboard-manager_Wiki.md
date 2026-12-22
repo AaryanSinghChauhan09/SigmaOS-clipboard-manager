@@ -4,7 +4,7 @@ clipboard manager
 
 ## Component contract
 
-- **Provides:** sigmaclipboardmanager
+- **Provides:** `sigmaclipboardmanager`
 - **Maturity:** Implemented
 - **Language:** rust
 
