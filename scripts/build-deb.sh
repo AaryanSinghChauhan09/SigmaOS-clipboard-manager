@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: clipboard manager
- clipboard manager
+ SigmaOS component: clipboard manager
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
