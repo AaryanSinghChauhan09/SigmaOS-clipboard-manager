@@ -1,0 +1,1 @@
+**SigmaOS-clipboard-manager** · [Repository](https://github.com/AaryanSinghChauhan09/SigmaOS-clipboard-manager) · [Issues](https://github.com/AaryanSinghChauhan09/SigmaOS-clipboard-manager/issues) · [SigmaOS Wiki](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki)
