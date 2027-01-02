@@ -2,6 +2,7 @@
 
 - [Home](Home.md)
 - [clipboard-manager_Wiki](clipboard-manager_Wiki.md) — SigmaOS-clipboard-manager Component Wiki
+- [Development-Plan](Development-Plan.md) — SigmaOS-clipboard-manager — Development Plan
 
 ## Fleet
 
